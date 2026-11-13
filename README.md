@@ -1,8 +1,7 @@
 # Lululime Datathon Dataset
 
-Dataset generator for the WiDS x USS Datathon (November 21, 2026). It simulates four years of sales at Lululime, a fictional athleisure store, and outputs three CSV files for participants.
+Dataset generator for the WiDS x USS Datathon
 
-**Keep this repo private until after the event.** The code and `docs/` describe every hidden pattern in the data.
 
 ## Setup
 
