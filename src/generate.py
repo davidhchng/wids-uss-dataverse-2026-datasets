@@ -62,14 +62,6 @@ def black_friday(year):
     return thanksgiving + datetime.timedelta(days=1)
 
 
-def next_eval_date(date):
-    for year in [date.year, date.year + 1]:
-        for (m, d) in cfg.TIER_EVAL_DATES:
-            eval_date = datetime.date(year, m, d)
-            if eval_date > date:
-                return eval_date
-
-
 def build_day_info(date):
     info = {
         "date": date,
@@ -109,10 +101,6 @@ def build_day_info(date):
 
     race = marathon_date(date.year)
     info["marathon_window"] = race - datetime.timedelta(days=cfg.MARATHON_WINDOW_DAYS) <= date < race
-
-    nxt = next_eval_date(date)
-    info["days_to_eval"] = (nxt - date).days if nxt >= cfg.FIRST_TIER_EVAL else 999
-    info["is_eval_day"] = (date.month, date.day) in cfg.TIER_EVAL_DATES and date >= cfg.FIRST_TIER_EVAL
     return info
 
 
@@ -187,6 +175,8 @@ def generate_starting_customers():
 # Loyalty helpers
 # ---------------------------------------------------------------
 TIER_RANK = {"Member": 0, "Silver": 1, "Gold": 2}
+TIER_THRESHOLD = {"Silver": cfg.SILVER_THRESHOLD, "Gold": cfg.GOLD_THRESHOLD}
+NEXT_TIER = {"Member": "Silver", "Silver": "Gold", "Gold": None}
 
 
 def tier_for_points(points):
@@ -197,35 +187,44 @@ def tier_for_points(points):
     return "Member"
 
 
-def gaming_target(c, date, day_info):
-    # returns the threshold a member is trying to hit before the next evaluation, or None
-    if not c.is_member or day_info["days_to_eval"] > cfg.GAMING_WINDOW_DAYS:
-        return None
+def tier_close_to_expiry(c, date):
+    return c.tier_expires is not None and (c.tier_expires - date).days <= cfg.GAMING_WINDOW_DAYS
+
+
+def gaming_target(c, date):
+    # returns (threshold the member is trying to hit, whether their tier is about to run out), or (None, False)
+    if not c.is_member:
+        return None, False
     trailing = c.trailing_points(date)
-    targets = []
-    if c.tier == "Gold":
-        targets = [cfg.GOLD_THRESHOLD]
-    elif c.tier == "Silver":
-        targets = [cfg.SILVER_THRESHOLD, cfg.GOLD_THRESHOLD]
-    else:
-        targets = [cfg.SILVER_THRESHOLD]
-    for t in targets:
-        if trailing >= t:
-            continue
-        if trailing >= cfg.GAMING_NEAR_FRACTION * t:
-            return t
-        return None
-    return None
+    # trying to keep the current tier before it runs out
+    if tier_close_to_expiry(c, date):
+        keep = TIER_THRESHOLD[c.tier]
+        if cfg.GAMING_NEAR_FRACTION * keep <= trailing < keep:
+            return keep, True
+    # trying to reach the next tier
+    nxt = NEXT_TIER[c.tier]
+    if nxt is not None and cfg.GAMING_NEAR_FRACTION * TIER_THRESHOLD[nxt] <= trailing < TIER_THRESHOLD[nxt]:
+        return TIER_THRESHOLD[nxt], False
+    return None, False
 
 
-def evaluate_tiers(customers, date):
-    for c in customers:
-        if not c.is_member:
-            continue
-        new_tier = tier_for_points(c.trailing_points(date))
-        if TIER_RANK[new_tier] < TIER_RANK[c.tier]:
-            c.demoted_until = date + datetime.timedelta(days=cfg.DEMOTION_WINDOW_DAYS)
+def upgrade_tier(c, date):
+    # after a purchase (or return): reaching a threshold gives that tier right away, for 12 months
+    new_tier = tier_for_points(c.trailing_points(date))
+    if new_tier != "Member" and TIER_RANK[new_tier] >= TIER_RANK[c.tier]:
         c.tier = new_tier
+        c.tier_expires = date + datetime.timedelta(days=cfg.TIER_LENGTH_DAYS)
+
+
+def expire_tier(c, date):
+    # a Silver/Gold tier that has run out drops to whatever the last 365 days of points are worth
+    while c.tier_expires is not None and date >= c.tier_expires:
+        expiry = c.tier_expires
+        new_tier = tier_for_points(c.trailing_points(expiry))
+        if TIER_RANK[new_tier] < TIER_RANK[c.tier]:
+            c.demoted_until = expiry + datetime.timedelta(days=cfg.DEMOTION_WINDOW_DAYS)
+        c.tier = new_tier
+        c.tier_expires = expiry + datetime.timedelta(days=cfg.TIER_LENGTH_DAYS) if new_tier != "Member" else None
 
 
 # ---------------------------------------------------------------
@@ -239,23 +238,24 @@ def tier_label(c, day_info):
     return c.tier
 
 
-def make_row(txn, date, time, c, item_id, qty, unit_price, row_type, tier, notes=""):
+def make_row(txn, date, time, c, item_id, qty, unit_price, row_type, tier, notes="", related_txn=None):
     return {
         "txn": txn, "date": date, "time": time, "customer_id": c.customer_id,
         "item_id": item_id, "quantity": qty, "unit_price_paid": unit_price, "row_type": row_type,
         "tier_at_purchase": tier, "points_earned": 0, "points_redeemed": 0,
         "points_balance_after": "", "notes": notes,
+        "related_txn": related_txn,   # returns -> the purchase, repair pickups -> the drop-off
     }
 
 
-def schedule_repair(c, item_id, date, day_info, pickups):
+def schedule_repair(c, item_id, date, day_info, pickups, txn):
     days = random.randint(*cfg.REPAIR_FAST_DAYS)
     if date.month in [10, 11, 12, 1, 2] and random.random() < cfg.REPAIR_BACKLOG_PROBABILITY:
         days += random.randint(*cfg.REPAIR_BACKLOG_EXTRA_DAYS)
     pickup_date = date + datetime.timedelta(days=days)
     if pickup_date.month == 12 and pickup_date.day == 25:
         pickup_date += datetime.timedelta(days=1)
-    pickups.setdefault(pickup_date, []).append((c, item_id, days))
+    pickups.setdefault(pickup_date, []).append((c, item_id, days, txn))
     c.has_repaired = True
 
 
@@ -266,6 +266,7 @@ def handle_visit(c, date, day_info, sales_rows, pickups, returns,
     txn = txn_counter
     time = c.time_preferences.generate_visit_time(day_info["is_weekend"])
     c.visit_count += 1
+    expire_tier(c, date)   # usually already done in the day loop, but churned customers still pick up / return
 
     # loyalty sign up
     if day_info["loyalty_live"] and not c.is_member:
@@ -285,8 +286,8 @@ def handle_visit(c, date, day_info, sales_rows, pickups, returns,
     # --- repair pickup (comes first if this visit is a pickup)
     buy_something = True
     if pickup is not None:
-        repair_item, turnaround = pickup
-        rows.append(make_row(txn, date, time, c, repair_item, 1, 0, "Repair Pickup", tier))
+        repair_item, turnaround, drop_txn = pickup
+        rows.append(make_row(txn, date, time, c, repair_item, 1, 0, "Repair Pickup", tier, related_txn=drop_txn))
         fast = turnaround <= cfg.REPAIR_SLOW_CUTOFF
         # smooth drop-off around the cutoff instead of a hard step
         fade = 1 / (1 + math.exp((turnaround - cfg.REPAIR_SLOW_CUTOFF) / 2.5))
@@ -298,7 +299,7 @@ def handle_visit(c, date, day_info, sales_rows, pickups, returns,
     elif repair_only:
         notes = random.choice(cfg.REPAIR_NOTES)
         rows.append(make_row(txn, date, time, c, "R01", 1, 0, "Repair Drop-off", tier, notes))
-        schedule_repair(c, "R01", date, day_info, pickups)
+        schedule_repair(c, "R01", date, day_info, pickups, txn)
         buy_something = random.random() < 0.2
         n_items = 1
     else:
@@ -316,7 +317,7 @@ def handle_visit(c, date, day_info, sales_rows, pickups, returns,
                 del basket[item_id]
                 rows.append(make_row(txn, date, time, c, "R01", 1, 0, "Repair Drop-off", tier,
                                      random.choice(cfg.REPAIR_NOTES)))
-                schedule_repair(c, "R01", date, day_info, pickups)
+                schedule_repair(c, "R01", date, day_info, pickups, txn)
                 break
         for item_id in list(basket.keys()):
             cat = ITEMS_BY_ID[item_id]["category"]
@@ -324,13 +325,14 @@ def handle_visit(c, date, day_info, sales_rows, pickups, returns,
                 del basket[item_id]
                 rows.append(make_row(txn, date, time, c, "R02", 1, 0, "Repair Drop-off", tier,
                                      random.choice(cfg.REPAIR_NOTES)))
-                schedule_repair(c, "R02", date, day_info, pickups)
+                schedule_repair(c, "R02", date, day_info, pickups, txn)
                 break
 
     # --- tier gaming: top up the basket to cross the threshold
     if c.is_member and basket:
-        target = gaming_target(c, date, day_info)
-        if target is not None and random.random() < cfg.GAMING_TOP_UP_PROBABILITY:
+        target, deadline = gaming_target(c, date)
+        top_up_p = cfg.GAMING_TOP_UP_PROBABILITY if deadline else cfg.GAMING_UPGRADE_TOP_UP_PROBABILITY
+        if target is not None and random.random() < top_up_p:
             mult = cfg.TIER_MULTIPLIER[c.tier]
             trailing = c.trailing_points(date)
             for _ in range(4):
@@ -378,6 +380,7 @@ def handle_visit(c, date, day_info, sales_rows, pickups, returns,
         earned = int(gross * cfg.POINTS_PER_DOLLAR * cfg.TIER_MULTIPLIER[c.tier])
         c.points_balance = c.points_balance - redeemed + earned
         c.points_log.append((date, earned))
+        upgrade_tier(c, date)   # new tier starts from the next visit
 
         # split earned/redeemed across rows by price
         earned_left, redeemed_left = earned, redeemed
@@ -410,19 +413,27 @@ def handle_visit(c, date, day_info, sales_rows, pickups, returns,
                 return_date = date + random_days(*cfg.RETURN_DAYS)
                 if return_date.month == 12 and return_date.day == 25:
                     return_date += datetime.timedelta(days=1)
-                returns.setdefault(return_date, []).append((c, r["item_id"], r["unit_price_paid"]))
+                points_per_unit = int(r["points_earned"] / r["quantity"]) if c.is_member else 0
+                returns.setdefault(return_date, []).append((c, r["item_id"], r["unit_price_paid"], txn, points_per_unit))
 
     sales_rows.extend(rows)
 
 
-def handle_return(c, item_id, unit_price, date, day_info, sales_rows):
+def handle_return(c, item_id, unit_price, date, day_info, sales_rows, purchase_txn, points_per_unit):
     global txn_counter
     txn_counter += 1
     time = c.time_preferences.generate_visit_time(day_info["is_weekend"])
+    expire_tier(c, date)
     tier = tier_label(c, day_info)
     row = make_row(txn_counter, date, time, c, item_id, -1, unit_price, "Return", tier,
-                   random.choice(cfg.RETURN_NOTES))
+                   random.choice(cfg.RETURN_NOTES), related_txn=purchase_txn)
     if c.is_member:
+        # take back the points the item earned (never below a zero balance)
+        taken = min(points_per_unit, c.points_balance)
+        c.points_balance -= taken
+        if taken:
+            c.points_log.append((date, -taken))
+        row["points_earned"] = -taken
         row["points_balance_after"] = c.points_balance
     sales_rows.append(row)
 
@@ -433,14 +444,15 @@ def handle_return(c, item_id, unit_price, date, day_info, sales_rows):
 def visit_probability(c, date, day_info):
     p = c.visits_per_month / 30 * c.day_preferences.scaling_factor(day_info["dow"]) * day_info["store_factor"]
     if day_info["post_competitor"]:
-        p *= 1 - cfg.COMPETITOR_VISIT_HIT * c.price_sens ** 2
+        base = cfg.COMPETITOR_VISIT_HIT_BASE if day_info["days_since_competitor"] < 180 else 0
+        p *= 1 - base - cfg.COMPETITOR_VISIT_HIT * c.price_sens ** 2
     if c.is_member:
         p *= cfg.LOYALTY_VISIT_BOOST
     if c.demoted_until is not None and date <= c.demoted_until:
         p *= cfg.DEMOTION_VISIT_FACTOR
     if c.has_repaired:
         p *= cfg.REPAIR_VISIT_BOOST
-    if day_info["days_to_eval"] <= cfg.GAMING_WINDOW_DAYS and gaming_target(c, date, day_info) is not None:
+    if tier_close_to_expiry(c, date) and gaming_target(c, date)[1]:
         p *= cfg.GAMING_VISIT_BOOST
     return min(p, 0.9)
 
@@ -459,15 +471,15 @@ def simulate():
     while current_date <= cfg.DATA_END:
         day_info = build_day_info(current_date)
 
-        if day_info["is_eval_day"]:
-            evaluate_tiers(active, current_date)
+        for c in active:
+            expire_tier(c, current_date)
 
         if not day_info["closed"]:
             # scheduled repair pickups and returns (they still happen even if the customer churned)
-            for (c, item_id, days) in pickups.pop(current_date, []):
-                handle_visit(c, current_date, day_info, sales_rows, pickups, returns, pickup=(item_id, days))
-            for (c, item_id, price) in returns.pop(current_date, []):
-                handle_return(c, item_id, price, current_date, day_info, sales_rows)
+            for (c, item_id, days, drop_txn) in pickups.pop(current_date, []):
+                handle_visit(c, current_date, day_info, sales_rows, pickups, returns, pickup=(item_id, days, drop_txn))
+            for (c, item_id, price, purchase_txn, pts) in returns.pop(current_date, []):
+                handle_return(c, item_id, price, current_date, day_info, sales_rows, purchase_txn, pts)
 
             # regular customers deciding whether to come in
             for c in active:
@@ -532,7 +544,8 @@ def write_sales_csv(sales_rows, path):
             out.append(r)
 
     fieldnames = ["transaction_id", "date", "time", "customer_id", "item_id", "quantity", "unit_price_paid",
-                  "row_type", "tier_at_purchase", "points_earned", "points_redeemed", "points_balance_after", "notes"]
+                  "row_type", "original_transaction_id", "tier_at_purchase", "points_earned", "points_redeemed",
+                  "points_balance_after", "notes"]
     with open(path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
@@ -546,6 +559,8 @@ def write_sales_csv(sales_rows, path):
                 "quantity": r["quantity"],
                 "unit_price_paid": r["unit_price_paid"],
                 "row_type": r["row_type"],
+                # blank if the original purchase / drop-off happened before the data window
+                "original_transaction_id": txn_ids.get(r["related_txn"], ""),
                 "tier_at_purchase": r["tier_at_purchase"],
                 "points_earned": r["points_earned"] if r["tier_at_purchase"] not in ["", "Non-member"] else "",
                 "points_redeemed": r["points_redeemed"] if r["tier_at_purchase"] not in ["", "Non-member"] else "",

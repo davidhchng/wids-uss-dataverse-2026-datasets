@@ -37,6 +37,7 @@ class Customer:
         self.is_member = False
         self.loyalty_join_date = None
         self.tier = None
+        self.tier_expires = None         # date a Silver/Gold tier runs out (None for plain members)
         self.points_balance = 0
         self.points_log = deque()        # (date, points earned), used for the trailing 365 day total
         self.demoted_until = None
@@ -141,7 +142,7 @@ class ItemPreferences:
 
         if day_info["post_competitor"]:
             if item["category"] == "Leggings":
-                w *= 1 - cfg.COMPETITOR_LEGGINGS_HIT * c.price_sens
+                w *= 1 - cfg.COMPETITOR_LEGGINGS_HIT_BASE - cfg.COMPETITOR_LEGGINGS_HIT * c.price_sens
             else:
                 w *= 1 - 0.1 * c.price_sens
         return w

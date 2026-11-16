@@ -119,10 +119,12 @@ GIFT_EXTRA_ITEMS = 0.4           # bigger baskets in the gift season
 # ---------------------------------------------------------------
 # Competitor (Pattern 4 + the composition effect, Pattern 5)
 # ---------------------------------------------------------------
-COMPETITOR_VISIT_HIT = 0.55           # visits drop by up to 55% (scaled by price_sens squared, so it hits the young hardest)
+COMPETITOR_VISIT_HIT_BASE = 0.12      # everyone visits a bit less for the first 180 days (trying out the new store), then comes back
+COMPETITOR_VISIT_HIT = 0.55           # visits drop by up to 55% more (scaled by price_sens squared, so it hits the young hardest)
 COMPETITOR_CHURN_BOOST_EARLY = 4.0    # churn x (1 + this * price_sens^2) for the first 180 days
 COMPETITOR_CHURN_BOOST_LATER = 1.0    # after that
-COMPETITOR_LEGGINGS_HIT = 0.6         # leggings are what the competitor undercuts
+COMPETITOR_LEGGINGS_HIT_BASE = 0.1    # leggings are what the competitor undercuts, everyone buys a few less
+COMPETITOR_LEGGINGS_HIT = 0.5         # and price sensitive customers buy a lot less
 
 # ---------------------------------------------------------------
 # Loyalty (Patterns 6, 7, 8)
@@ -134,14 +136,15 @@ REDEEM_PROBABILITY = 0.45
 TIER_MULTIPLIER = {"Member": 1.0, "Silver": 1.25, "Gold": 1.5}
 SILVER_THRESHOLD = 600                # points earned in the last 365 days
 GOLD_THRESHOLD = 2000
+TIER_LENGTH_DAYS = 365                # reach a threshold -> new tier right away, kept for 12 months
+                                      # (reaching it again while you hold the tier restarts the 12 months)
 LOYALTY_JOIN_PROBABILITY = {2.0: 0.6, 0.7: 0.4, 0.2: 0.25}   # per visit, by visits_per_month
 LOYALTY_VISIT_BOOST = 1.35            # members visit 35% more
-TIER_EVAL_DATES = [(1, 1), (4, 1), (7, 1), (10, 1)]           # quarterly tier evaluation (month, day)
-FIRST_TIER_EVAL = datetime.date(2024, 10, 1)
-GAMING_WINDOW_DAYS = 21               # last 3 weeks before an evaluation
+GAMING_WINDOW_DAYS = 21               # last 3 weeks before a member's tier runs out
 GAMING_NEAR_FRACTION = 0.75           # "near" means within 75%-100% of the threshold
-GAMING_VISIT_BOOST = 2.5
-GAMING_TOP_UP_PROBABILITY = 0.7
+GAMING_VISIT_BOOST = 2.5              # near the threshold with the tier about to run out -> visits more
+GAMING_TOP_UP_PROBABILITY = 0.7       # about to lose a tier and near its threshold -> tops up the basket
+GAMING_UPGRADE_TOP_UP_PROBABILITY = 0.2   # near the next tier's threshold -> sometimes tops up (no deadline, so less urgent)
 DEMOTION_WINDOW_DAYS = 90
 DEMOTION_CHURN_BOOST = 6
 DEMOTION_VISIT_FACTOR = 0.6

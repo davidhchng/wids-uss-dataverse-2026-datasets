@@ -210,74 +210,123 @@ print("P6 profit-ish per txn member vs not (gross, points$):")
 print(mem.groupby("member")[["gross", "points_dollars", "net"]].mean().round(1))
 
 # ---------------------------------------------------------------
-# P7 tier gaming: trailing points at evaluation dates
+# Rebuild every member's tier from the csv, the way a team would have to.
+# Rules: points earned in the last 365 days count (returns take points back). Reaching 600 / 2000 gives
+# Silver / Gold from the next visit, for 12 months. Reaching it again while holding the tier restarts the
+# 12 months. When a tier runs out it drops to whatever the last 365 days of points are worth.
 # ---------------------------------------------------------------
-memb_rows = df[df["tier_at_purchase"].isin(["Member", "Silver", "Gold"]) & (df["row_type"] == "Purchase")]
-pts = memb_rows.groupby(["customer_id", "date"])["points_earned"].sum().reset_index()
-eval_dates = [pd.Timestamp(datetime.date(y, m, 1)) for y in range(2024, 2027) for m in [1, 4, 7, 10]]
-eval_dates = [d for d in eval_dates if pd.Timestamp(cfg.FIRST_TIER_EVAL) <= d <= pd.Timestamp(cfg.DATA_END)]
-trail = []
-for d in eval_dates:
-    w = pts[(pts["date"] < d) & (pts["date"] >= d - pd.Timedelta(days=365))]
-    trail.append(w.groupby("customer_id")["points_earned"].sum())
-trail = pd.concat(trail)
+MEMBER_TIERS = ["Member", "Silver", "Gold"]
+rank = {"Member": 0, "Silver": 1, "Gold": 2}
+TIER_DAYS = pd.Timedelta(days=cfg.TIER_LENGTH_DAYS)
+YEAR = pd.Timedelta(days=365)
+END = pd.Timestamp(cfg.DATA_END)
+
+
+def tier_for(points):
+    return "Gold" if points >= cfg.GOLD_THRESHOLD else "Silver" if points >= cfg.SILVER_THRESHOLD else "Member"
+
+
+def rebuild_member(cid, g):
+    log, state = [], {"tier": "Member", "expires": None, "since": g["date"].iloc[0]}
+    buys, intervals = [], []
+    trailing = lambda d: sum(p for dd, p in log if dd >= d - YEAR)
+
+    def change(d, new):
+        intervals.append((cid, state["since"], d, state["tier"], new))
+        state["tier"], state["since"] = new, d
+
+    def expire_until(d):
+        while state["expires"] is not None and d >= state["expires"]:
+            e = state["expires"]
+            new = tier_for(trailing(e))
+            if new != state["tier"]:
+                change(e, new)
+            state["expires"] = e + TIER_DAYS if new != "Member" else None
+
+    for r in g.itertuples():
+        expire_until(r.date)
+        before = trailing(r.date)
+        log.append((r.date, r.points))
+        if r.kind != "Purchase":
+            continue
+        after = trailing(r.date)
+        buys.append((cid, r.date, state["tier"], r.tier_shown, before, after, r.gross))
+        new = tier_for(after)
+        if new != "Member" and rank[new] >= rank[state["tier"]]:
+            if new != state["tier"]:
+                change(r.date, new)
+            state["expires"] = r.date + TIER_DAYS
+    expire_until(END)
+    intervals.append((cid, state["since"], END + pd.Timedelta(days=1), state["tier"], None))
+    return buys, intervals
+
+
+mrows = df[df["tier_at_purchase"].isin(MEMBER_TIERS) & df["row_type"].isin(["Purchase", "Return"])]
+mev = mrows.groupby("transaction_id").agg(customer_id=("customer_id", "first"), date=("date", "first"),
+                                          time=("time", "first"), points=("points_earned", "sum"),
+                                          gross=("gross", "sum"), kind=("row_type", "first"),
+                                          tier_shown=("tier_at_purchase", "first")).reset_index()
+mev = mev.sort_values(["customer_id", "date", "time"])
+all_buys, all_iv = [], []
+for cid, g in mev.groupby("customer_id", sort=False):
+    b, iv = rebuild_member(cid, g)
+    all_buys += b
+    all_iv += iv
+buys = pd.DataFrame(all_buys, columns=["customer_id", "date", "tier", "tier_shown", "before", "after", "gross"])
+iv = pd.DataFrame(all_iv, columns=["customer_id", "start", "end", "tier", "next_tier"])
+print(f"\ntier rebuild matches tier_at_purchase on {(buys['tier'] == buys['tier_shown']).mean():.1%} of member purchases")
+
+# ---------------------------------------------------------------
+# P7 tier gaming: members close to the next tier top up their basket to cross it
+# ---------------------------------------------------------------
 fig, axes = plt.subplots(1, 2, figsize=(13, 4))
-axes[0].hist(trail[(trail > 200) & (trail < 2800)], bins=np.arange(200, 2800, 50))
+after = buys["after"]
+axes[0].hist(after[(after > 200) & (after < 2800)], bins=np.arange(200, 2800, 50))
 axes[0].axvline(cfg.SILVER_THRESHOLD, color="red")
 axes[0].axvline(cfg.GOLD_THRESHOLD, color="red")
-axes[0].set_title("P7: trailing-365 points at each evaluation date")
-# member visits by days before quarter end
-mtx = txns[txns["tier"].isin(["Member", "Silver", "Gold"])].copy()
-mtx["days_to_qend"] = mtx["date"].apply(lambda d: (min(e for e in [pd.Timestamp(datetime.date(d.year + (1 if mm == 1 and d.month > 1 else 0), mm, 1)) for mm in [1, 4, 7, 10]] if e > d) - d).days)
-ntx = txns[txns["tier"] == "Non-member"].copy()
-ntx["days_to_qend"] = ntx["date"].apply(lambda d: (min(e for e in [pd.Timestamp(datetime.date(d.year + (1 if mm == 1 and d.month > 1 else 0), mm, 1)) for mm in [1, 4, 7, 10]] if e > d) - d).days)
-for name, t in [("members", mtx), ("non-members", ntx)]:
-    t = t[(t["date"].dt.month != 12) & (t["date"].dt.month != 11)]
-    s = t.groupby("days_to_qend").size()
-    (s / s.mean()).rolling(3, center=True).mean().plot(ax=axes[1], label=name)
-axes[1].legend()
-axes[1].invert_xaxis()
-axes[1].set_title("P7: txns by days until quarter end (no Nov/Dec)")
+axes[0].set_title("P7: trailing-365 points right after each member purchase")
+b7 = buys[~buys["date"].dt.month.isin([11, 12])].copy()   # no holiday baskets
+b7["progress"] = b7["before"] / b7["tier"].map({"Member": cfg.SILVER_THRESHOLD, "Silver": cfg.GOLD_THRESHOLD})
+b7["progress_bucket"] = pd.cut(b7["progress"], [-1, 0.5, 0.75, 1.0], right=False, labels=["0-50%", "50-75%", "75-100%"])
+res7 = b7.dropna(subset=["progress_bucket"]).groupby(["tier", "progress_bucket"], observed=True)["gross"].agg(["mean", "size"])
+print("P7 avg basket by how close the member was to the next tier (no Nov/Dec):\n", res7.round(1))
+res7["mean"].unstack().plot(kind="bar", ax=axes[1])
+axes[1].set_title("P7: avg basket by progress to the next tier (no Nov/Dec)")
 save(fig, "07_tier_gaming.png")
-just_above = ((trail >= cfg.SILVER_THRESHOLD) & (trail < cfg.SILVER_THRESHOLD + 100)).sum()
-just_below = ((trail >= cfg.SILVER_THRESHOLD - 100) & (trail < cfg.SILVER_THRESHOLD)).sum()
-print(f"\nP7 silver: just below {just_below}, just above {just_above}")
-just_above = ((trail >= cfg.GOLD_THRESHOLD) & (trail < cfg.GOLD_THRESHOLD + 150)).sum()
-just_below = ((trail >= cfg.GOLD_THRESHOLD - 150) & (trail < cfg.GOLD_THRESHOLD)).sum()
+just_above = ((after >= cfg.SILVER_THRESHOLD) & (after < cfg.SILVER_THRESHOLD + 100)).sum()
+just_below = ((after >= cfg.SILVER_THRESHOLD - 100) & (after < cfg.SILVER_THRESHOLD)).sum()
+print(f"P7 silver: just below {just_below}, just above {just_above}")
+just_above = ((after >= cfg.GOLD_THRESHOLD) & (after < cfg.GOLD_THRESHOLD + 150)).sum()
+just_below = ((after >= cfg.GOLD_THRESHOLD - 150) & (after < cfg.GOLD_THRESHOLD)).sum()
 print(f"P7 gold: just below {just_below}, just above {just_above}")
 
 # ---------------------------------------------------------------
 # P8 demotion -> churn
-# For each eval date E: take members whose last visit before E was at Silver.
-# Rebuild trailing-365 points at E. Below 600 = demoted at E. Compare "came back within 120 days after E"
-# for demoted vs kept-Silver customers with similar points (600-900) and the same recent visit counts.
+# Demoted: a Silver tier ran out and dropped to Member on date E.
+# Kept: customers holding Silver on the first of each month E who were not demoted that day.
+# Compare "came back within 120 days of E", matched on visits in the 180 days before E.
 # ---------------------------------------------------------------
-rank = {"Member": 0, "Silver": 1, "Gold": 2}
-tier_rows = df[df["tier_at_purchase"].isin(rank.keys())].drop_duplicates("transaction_id")[["customer_id", "date", "tier_at_purchase"]]
 txn_dates = df.drop_duplicates("transaction_id")[["customer_id", "date"]]
-out8 = []
-for E in eval_dates:
-    if E > pd.Timestamp(cfg.DATA_END) - pd.Timedelta(days=120):
-        continue
-    before = tier_rows[tier_rows["date"] < E].sort_values("date").groupby("customer_id").last()
-    silver = before[before["tier_at_purchase"] == "Silver"].index
-    w = pts[(pts["date"] < E) & (pts["date"] >= E - pd.Timedelta(days=365))].groupby("customer_id")["points_earned"].sum()
-    w = w.reindex(silver).fillna(0)
-    recent = txn_dates[(txn_dates["date"] < E) & (txn_dates["date"] >= E - pd.Timedelta(days=180))].groupby("customer_id").size().reindex(silver).fillna(0)
-    after = txn_dates[(txn_dates["date"] >= E) & (txn_dates["date"] < E + pd.Timedelta(days=120))]["customer_id"].unique()
-    tmp = pd.DataFrame({"points": w, "recent_visits": recent})
-    tmp["came_back"] = tmp.index.isin(after)
-    tmp["group"] = np.where(tmp["points"] < cfg.SILVER_THRESHOLD, "Demoted (Silver->Member)",
-                            np.where(tmp["points"] < 900, "Kept Silver (600-900 pts)", "Kept Silver (900+)"))
-    tmp["E"] = E
-    out8.append(tmp)
-out8 = pd.concat(out8)
-out8["recent_bucket"] = pd.cut(out8["recent_visits"], [-1, 1, 3, 100], labels=["0-1", "2-3", "4+"])
+last_E = END - pd.Timedelta(days=120)
+demoted = iv[(iv["tier"] == "Silver") & (iv["next_tier"] == "Member") & (iv["end"] <= last_E)]
+demoted = pd.DataFrame({"customer_id": demoted["customer_id"], "E": demoted["end"], "group": "Demoted (Silver->Member)"})
+print(f"\nP8 demotions: Silver->Member {len(demoted)}, "
+      f"Gold->Silver {((iv['tier'] == 'Gold') & (iv['next_tier'] == 'Silver')).sum()}")
+kept = []
+for E in pd.date_range(cfg.LOYALTY_DATE, last_E, freq="MS"):
+    holding = iv[(iv["tier"] == "Silver") & (iv["start"] < E) & (iv["end"] > E)]
+    kept.append(pd.DataFrame({"customer_id": holding["customer_id"], "E": E, "group": "Kept Silver"}))
+out8 = pd.concat([demoted] + kept, ignore_index=True)
+x = out8.reset_index().merge(txn_dates, on="customer_id", how="left")
+x["recent"] = (x["date"] >= x["E"] - pd.Timedelta(days=180)) & (x["date"] < x["E"])
+x["back"] = (x["date"] >= x["E"]) & (x["date"] < x["E"] + pd.Timedelta(days=120))
+out8 = out8.join(x.groupby("index").agg(recent_visits=("recent", "sum"), came_back=("back", "any")))
+out8["recent_bucket"] = pd.cut(out8["recent_visits"], [-1, 1, 3, 1000], labels=["0-1", "2-3", "4+"])
 res8 = out8.groupby(["recent_bucket", "group"], observed=True)["came_back"].agg(["mean", "size"]).round(2)
-print("\nP8 came back within 120 days of evaluation, by visits in prior 180 days:\n", res8)
+print("P8 came back within 120 days, by visits in prior 180 days:\n", res8)
 fig, ax = plt.subplots(figsize=(9, 4))
 out8.groupby(["recent_bucket", "group"], observed=True)["came_back"].mean().unstack().plot(kind="bar", ax=ax)
-ax.set_title("P8: came back within 120 days of a tier evaluation (Silver members)")
+ax.set_title("P8: came back within 120 days (Silver members, demoted vs kept)")
 save(fig, "08_demotion.png")
 
 # ---------------------------------------------------------------
@@ -315,10 +364,10 @@ rep = df[df["row_type"].isin(["Repair Drop-off", "Repair Pickup"])].sort_values(
 drops = rep[rep["row_type"] == "Repair Drop-off"].drop_duplicates("transaction_id")
 picks = rep[rep["row_type"] == "Repair Pickup"].drop_duplicates("transaction_id")
 print(f"\nP10 repair drop-offs: {len(drops)}, pickups: {len(picks)}")
-# match each pickup to the latest earlier drop-off of the same customer + item
-m = pd.merge_asof(picks.sort_values("date")[["customer_id", "item_id", "date", "transaction_id"]],
-                  drops.sort_values("date")[["customer_id", "item_id", "date"]].rename(columns={"date": "drop_date"}),
-                  left_on="date", right_on="drop_date", by=["customer_id", "item_id"], direction="backward")
+# each pickup points at its drop-off through original_transaction_id
+m = picks[["transaction_id", "date", "original_transaction_id"]].merge(
+    drops[["transaction_id", "date"]].rename(columns={"transaction_id": "original_transaction_id", "date": "drop_date"}),
+    on="original_transaction_id")
 m["turnaround"] = (m["date"] - m["drop_date"]).dt.days
 pick_txn_purchases = purch.groupby("transaction_id")["gross"].sum()
 m["bought"] = m["transaction_id"].map(pick_txn_purchases).fillna(0) > 0
@@ -379,12 +428,8 @@ save(fig, "10_11_repairs.png")
 ret = df[df["row_type"] == "Return"]
 txns2 = txns.copy()
 txns2["points_share"] = txns2["points_dollars"] / txns2["gross"]
-# match returns to most recent purchase of that item by that customer
-rp = purch[["customer_id", "item_id", "date", "transaction_id"]].sort_values("date")
-rr = ret[["customer_id", "item_id", "date"]].sort_values("date").rename(columns={"date": "ret_date"})
-mm = pd.merge_asof(rr, rp.rename(columns={"date": "buy_date"}), left_on="ret_date", right_on="buy_date",
-                   by=["customer_id", "item_id"], direction="backward")
-returned_txns = mm["transaction_id"].value_counts()
+# each return points at its purchase through original_transaction_id
+returned_txns = ret.loc[ret["original_transaction_id"] != "", "original_transaction_id"].value_counts()
 txns2["n_returned"] = txns2.index.map(returned_txns).fillna(0)
 txns2["n_units"] = purch.groupby("transaction_id")["quantity"].sum()
 txns2["share_bucket"] = pd.cut(txns2["points_share"], [-0.01, 0, 0.25, 0.5, 0.75, 1.0])

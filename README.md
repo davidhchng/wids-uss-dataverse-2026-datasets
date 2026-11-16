@@ -33,7 +33,7 @@ python3 docs/make_pdf.py   # writes docs/Lululime_Dataset_Plan.pdf
 
 **customers.csv**: customer_id, signup_date, age_band, home_area, acquisition_channel, interests, loyalty_join_date
 
-**sales.csv** (one row per item per transaction): transaction_id, date, time, customer_id, item_id, quantity, unit_price_paid, row_type, tier_at_purchase, points_earned, points_redeemed, points_balance_after, notes
+**sales.csv** (one row per item per transaction): transaction_id, date, time, customer_id, item_id, quantity, unit_price_paid, row_type, original_transaction_id, tier_at_purchase, points_earned, points_redeemed, points_balance_after, notes
 
 **items.csv**: item_id, item_name, category, activity, season, price, production_cost
 
